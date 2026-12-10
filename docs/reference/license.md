@@ -5,6 +5,10 @@ description: "Licensing for the Mercure protocol (open) and the Mercure.rocks Hu
 
 # Mercure license
 
+This page describes the license of upstream Mercure. This fork is licensed under AGPL-3.0, as [NOTICE.md](../../NOTICE.md) describes.
+
+The Mercure Library Exception covers upstream's released code, not this fork's modifications. Contributions to this fork need no upstream Contributor License Agreement.
+
 Short version:
 
 - The **Mercure protocol** is open. Anyone can implement it, including in proprietary software.
@@ -19,7 +23,7 @@ The [Mercure specification](../../spec/mercure.md) is published with the IETF's 
 
 ## The Mercure.rocks reference hub license
 
-The Mercure.rocks Hub (this repository) is [AGPL-3.0](../../LICENSE), with the [Mercure Library Exception](../../COPYRIGHT).
+The Mercure.rocks Hub (the upstream repository) is [AGPL-3.0](../../LICENSE), with the [Mercure Library Exception](../../COPYRIGHT).
 
 In practice:
 

@@ -211,3 +211,74 @@ func TestMatchTopicsChecksGrantsFirst(t *testing.T) {
 	assert.True(t, s.MatchTopics(topics, true))
 	assert.True(t, s.MatchTopics(topics, false))
 }
+
+func TestNewLocalSubscriberOutBuffer(t *testing.T) {
+	t.Parallel()
+
+	tms := &TopicMatcherStore{}
+
+	t.Run("default when unconfigured", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms)
+		assert.Equal(t, outBufferLength, cap(s.out))
+	})
+
+	t.Run("custom value sizes the out channel", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms, withOutBuffer(32))
+		assert.Equal(t, 32, cap(s.out))
+	})
+
+	t.Run("zero from an unconfigured hub falls back to default", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms, withOutBuffer(0))
+		assert.Equal(t, outBufferLength, cap(s.out))
+	})
+}
+
+// TestLocalSubscriberLiveQueueHonorsConfiguredBuffer: a smaller configured buffer
+// sheds the pre-ready liveQueue earlier. The subscriber is not Ready, so dispatches
+// take the liveQueue path, bounded by the out channel's free capacity.
+func TestLocalSubscriberLiveQueueHonorsConfiguredBuffer(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+
+	for range MinSubscriberOutBuffer {
+		assert.True(t, s.Dispatch(ctx, &Update{}, false), "updates up to the configured bound are queued")
+	}
+
+	assert.False(t, s.Dispatch(ctx, &Update{}, false), "exceeding the configured (small) bound sheds, well below the default 1000")
+}
+
+// A subscription with no URL Pattern or URI Template has no replay limit. A
+// limit for it would cap its replay on a Bolt history or a Redis stream longer
+// than 100,000 updates.
+func TestSubscriberReplayLimitWithoutCountedMatchers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                string
+		subscribed, private []TopicMatcher
+	}{
+		{"no matchers", nil, nil},
+		{"exact matchers", stringsToExactMatchers([]string{"https://example.com/a"}), stringsToExactMatchers([]string{"https://example.com/b"})},
+		{"*", []TopicMatcher{urlPatternMatcher("*")}, stringsToExactMatchers([]string{"*"})},
+		{"deprecated topics without a template", []TopicMatcher{{Type: deprecatedMatcherTypeName, Pattern: "https://example.com/a"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := NewLocalSubscriber(EarliestLastEventID, slog.Default(), &TopicMatcherStore{})
+			s.setMatchers(tc.subscribed, tc.private)
+
+			limit, ok := s.ReplayLimit()
+			assert.False(t, ok)
+			assert.Zero(t, limit)
+		})
+	}
+}

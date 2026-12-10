@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -183,9 +184,35 @@ func (h *Hub) getWriteDeadline(s *LocalSubscriber) (deadline time.Time) {
 // SubscribeHandler creates a keep alive connection and sends the events to the subscribers.
 // A wrapping ResponseWriter must keep the write deadlines it sets: they end a blocked write by the token's exp.
 //
+// For a stream, w must support flushing (http.Flusher, or a FlushError method)
+// and setting a write deadline (a SetWriteDeadline method), directly or
+// through an Unwrap method as http.ResponseController resolves them.
+// SubscribeHandler panics with http.ErrNotSupported on a writer that cannot.
+// A HEAD request needs neither: it is answered with the stream's headers only.
+//
+// SetWriteDeadline must fail only once the connection is unusable, as
+// net/http's and Caddy's do. A writer that cannot flush makes the handler panic
+// before its teardown is set up, leaving the subscriber registered, so it is
+// unsupported.
+//
 //nolint:funlen,gocognit
 func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	// Admission runs before registerSubscriber reads the request body (QUERY
+	// parameters, or discarded GET and HEAD content), authorizes, and allocates.
+	// When admitSubscriber rejects the request, it has already written the
+	// response.
+	// `defer release()` is declared before `defer h.shutdown` below, so the slot is
+	// freed after the subscriber's transport teardown and never while it is held.
+	ctx, release, ok := h.admitSubscriber(ctx, w)
+	if !ok {
+		return
+	}
+
+	if release != nil {
+		defer release()
+	}
 
 	s, rc := h.registerSubscriber(ctx, w, r)
 	if s == nil {
@@ -194,10 +221,15 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 
 	ctx = context.WithValue(ctx, SubscriberContextKey, &s.Subscriber)
 
-	defer h.shutdown(ctx, s)
+	// Set by each exit of the loop below and read by the deferred shutdown.
+	disconnectReason := DisconnectReasonUnknown
+
+	defer func() { h.shutdown(ctx, s, disconnectReason) }()
 
 	// rc is nil if the first write failed, which may have left a partial frame that later writes would complete.
 	if rc == nil || !rc.setDefaultWriteDeadline(ctx) {
+		disconnectReason = DisconnectReasonWriteFailed
+
 		return
 	}
 
@@ -237,6 +269,9 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 
 	debugLevel := rc.hub.logger.Enabled(ctx, slog.LevelDebug)
 
+	// Nil when the metrics do not record write+flush latency.
+	observer, _ := h.metrics.(WriteFlushObserver)
+
 	// Reloads cancel h.ctx without draining; deadline-less connections must still exit or Shutdown hangs.
 	var (
 		hubCtxDoneC <-chan struct{}
@@ -264,6 +299,8 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 				rc.hub.logger.LogAttrs(ctx, slog.LevelDebug, "Hub is shutting down, closing connection")
 			}
 
+			disconnectReason = DisconnectReasonHubShutdown
+
 			return
 		case <-drainC:
 			drainC = nil
@@ -284,6 +321,8 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 			}
 
 			if !rc.setDefaultWriteDeadline(ctx) {
+				disconnectReason = DisconnectReasonWriteFailed
+
 				return
 			}
 
@@ -298,21 +337,38 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 				rc.hub.logger.LogAttrs(ctx, slog.LevelDebug, "Connection closed by the client")
 			}
 
+			disconnectReason = DisconnectReasonClientClosed
+
 			return
 		case <-heartbeatTimerC:
-			// Send an SSE comment as a heartbeat, to prevent issues with some proxies and old browsers
-			if !h.write(ctx, rc, ":\n") {
+			// Send an SSE comment as a heartbeat, to prevent issues with some proxies
+			// and old browsers.
+			start := time.Now()
+			if reason, ok := rc.endWriteFlush(observer, start, h.write(ctx, rc, []byte(":\n"))); !ok {
+				disconnectReason = reason
+
 				return
 			}
 
 			heartbeatTimer.Reset(h.heartbeat)
 		case <-disconnectionTimerC:
 			// Cleanly close the HTTP connection before the write deadline to prevent client-side errors
+			disconnectReason = DisconnectReasonWriteTimeout
+
 			return
 		case update, ok := <-rc.updates(s, interrupted):
 			rc.heldUpdate = nil
 
-			if !ok || !h.writeUpdates(ctx, rc, s, update, interrupted, debugLevel) {
+			if !ok {
+				disconnectReason = DisconnectReasonTransportEnded
+
+				return
+			}
+
+			start := time.Now()
+			if reason, ok := rc.endWriteFlush(observer, start, h.writeUpdates(ctx, rc, s, update, interrupted, debugLevel)); !ok {
+				disconnectReason = reason
+
 				return
 			}
 
@@ -323,6 +379,53 @@ func (h *Hub) SubscribeHandler(w http.ResponseWriter, r *http.Request) {
 				heartbeatTimer.Reset(h.heartbeat)
 			}
 		}
+	}
+}
+
+// admitSubscriber runs the transport's optional Admitter. It returns the
+// (possibly admission-marked) context, a release closure to defer (nil when the
+// transport has no admission control), and ok=false when rejected, having already
+// written the response (429 for a shed admission, 503 for any other TryAdmit
+// error, such as a closed transport).
+//
+// Request validation and authorization stay in registerSubscriber, after this
+// gate: admission sheds on capacity, not on request validity.
+func (h *Hub) admitSubscriber(ctx context.Context, w http.ResponseWriter) (context.Context, func(), bool) {
+	admitter, ok := h.transport.(Admitter)
+	if !ok {
+		return ctx, nil, true // the transport has no admission control
+	}
+
+	admitCtx, release, err := admitter.TryAdmit(ctx)
+	if err != nil {
+		h.writeAdmissionError(ctx, w, err)
+
+		return ctx, nil, false
+	}
+
+	return admitCtx, release, true
+}
+
+// writeAdmissionError maps a TryAdmit error to the HTTP response: an
+// *AdmissionError → 429 with an integer Retry-After (RFC 9110 delay-seconds,
+// rounded up); any other error (e.g. a closed transport) → 503.
+func (h *Hub) writeAdmissionError(ctx context.Context, w http.ResponseWriter, err error) {
+	// Advertised on every answer, refusals included (see registerSubscriber).
+	w.Header()["Accept-Query"] = headerAcceptQuery
+
+	if ae, ok := errors.AsType[*AdmissionError](err); ok {
+		// Integer ceil without importing math: (d + 1s - 1ns) / 1s.
+		if secs := int((ae.RetryAfter + time.Second - time.Nanosecond) / time.Second); secs > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
+
+		http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+	} else {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+	}
+
+	if h.logger.Enabled(ctx, slog.LevelDebug) {
+		h.logger.LogAttrs(ctx, slog.LevelDebug, "Subscriber admission rejected", slog.Any("error", err))
 	}
 }
 
@@ -364,12 +467,15 @@ func (h *Hub) registerSubscriber(ctx context.Context, w http.ResponseWriter, r *
 
 	lastEventID, lastEventIDSet := h.retrieveLastEventID(ctx, r, values)
 
-	var claims *claims
+	var (
+		claims  *claims
+		counted bindingValue
+	)
 
 	if h.subscriberConfigured { //nolint:nestif
 		var err error
 
-		claims, err = h.authorize(r, false)
+		claims, counted, err = h.authorizeAndBindCounted(r, span, false)
 		if err != nil || (claims == nil && !h.anonymous) {
 			h.writeAuthError(w, r, err)
 
@@ -417,11 +523,15 @@ func (h *Hub) registerSubscriber(ctx context.Context, w http.ResponseWriter, r *
 		privateTopicMatchers = claims.authz.subscribeMatchers()
 	}
 
-	s := NewLocalSubscriber(lastEventID, h.logger, h.topicMatcherStore)
+	s := NewLocalSubscriber(lastEventID, h.logger, h.topicMatcherStore, withOutBuffer(h.subscriberOutBuffer))
 	s.RequestLastEventIDSet = lastEventIDSet
 	s.legacyClient = h.isLegacyClient(values)
 	h.logLegacyClientLastEventID(ctx, values, s.legacyClient)
 	s.Claims = claims
+	// Read only by the metrics hooks (SubscriberConnected and the disconnect in
+	// shutdown), so the binding value is counted and uncounted once per
+	// connection. Set before AddSubscriber hands s to the transport; never changed.
+	s.counted = counted
 	s.subscriptionPermit = permit
 	s.clientIP = h.clientIP(r)
 	s.setMatchers(matchers, privateTopicMatchers)
@@ -435,20 +545,13 @@ func (h *Hub) registerSubscriber(ctx context.Context, w http.ResponseWriter, r *
 
 	addCtx := context.WithoutCancel(ctx)
 
+	// The hub's later log lines about the subscriber get it from the log handler
+	// via ctx; "New subscriber" also names it, for a logger without that handler.
+	// addCtx omits it, so the transport's lines do not name it twice.
+	ctx = context.WithValue(ctx, SubscriberContextKey, &s.Subscriber)
+
 	if err := h.transport.AddSubscriber(addCtx, s); err != nil {
-		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-
-		if h.logger.Enabled(ctx, slog.LevelError) {
-			h.logger.LogAttrs(ctx, slog.LevelError, "Unable to add subscriber", slog.Any("error", err))
-		}
-
-		// Not shutdown(): no active:true was sent, so no active:false must follow.
-		s.Disconnect()
-
-		if err := h.transport.RemoveSubscriber(addCtx, s); err != nil && h.logger.Enabled(ctx, slog.LevelError) {
-			h.logger.LogAttrs(ctx, slog.LevelError, "Failed to remove subscriber after a failed registration", slog.Any("error", err))
-		}
-
+		h.abandonSubscriber(ctx, addCtx, w, s, err)
 		recordSpanError(span, err)
 
 		return nil, nil
@@ -480,6 +583,32 @@ func (h *Hub) registerSubscriber(ctx context.Context, w http.ResponseWriter, r *
 	registered = true
 
 	return s, rc
+}
+
+// abandonSubscriber answers a failed AddSubscriber with 503 and logs err,
+// then disconnects s and removes it: the transport may have listed it.
+func (h *Hub) abandonSubscriber(ctx, addCtx context.Context, w http.ResponseWriter, s *LocalSubscriber, err error) {
+	http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+
+	// A closed transport is shutting down, not failing: Debug.
+	level := slog.LevelError
+	if errors.Is(err, ErrClosedTransport) {
+		level = slog.LevelDebug
+	}
+
+	if h.logger.Enabled(ctx, level) {
+		h.logger.LogAttrs(ctx, level, "Unable to add subscriber", slog.Any("error", err))
+	}
+
+	// Not shutdown(): no active:true was sent, so no active:false must follow.
+	s.Disconnect()
+
+	// A closed transport has nothing left to remove.
+	if err := h.transport.RemoveSubscriber(addCtx, s); err != nil && !errors.Is(err, ErrClosedTransport) {
+		if h.logger.Enabled(ctx, slog.LevelError) {
+			h.logger.LogAttrs(ctx, slog.LevelError, "Failed to remove subscriber after a failed registration", slog.Any("error", err))
+		}
+	}
 }
 
 //nolint:gochecknoglobals
@@ -699,15 +828,39 @@ func (h *Hub) retrieveLastEventID(ctx context.Context, r *http.Request, query ur
 	return "", headerPresent || queryPresent
 }
 
-// Write sends the given string to the client.
+// endWriteFlush records a heartbeat or a batch of updates that started at
+// start, and returns false with the disconnect reason when it was not written.
+// A heartbeat or batch that fails or is refused after the connection's write
+// deadline ends as write_timeout and is not observed. Any other failure
+// ends as write_failed and is observed as failed.
+func (rc *responseController) endWriteFlush(observer WriteFlushObserver, start time.Time, written bool) (DisconnectReason, bool) {
+	if !written && rc.pastWriteDeadline() {
+		return DisconnectReasonWriteTimeout, false
+	}
+
+	if observer != nil {
+		observer.ObserveWriteFlush(time.Since(start).Seconds(), written)
+	}
+
+	if !written {
+		return DisconnectReasonWriteFailed, false
+	}
+
+	return "", true
+}
+
+// Write sends the given bytes to the client.
 // It returns false if the subscriber has been disconnected (e.g. timeout).
-func (h *Hub) write(ctx context.Context, rc *responseController, data string) bool {
+func (h *Hub) write(ctx context.Context, rc *responseController, data []byte) bool {
 	if !rc.prepareWrite(ctx) {
 		return false
 	}
 
 	// A partial write breaks the stream framing, and HTTP/3 does not report it again on flush.
-	if _, err := rc.rw.Write([]byte(data)); err != nil {
+	if _, err := rc.rw.Write(data); err != nil {
+		// The level gate conditions the log line only. A failed Write is not
+		// always reported by the Flush that follows: over HTTP/2 a write above
+		// the buffer size bypasses it, so Flush can then return nil.
 		if h.logger.Enabled(ctx, slog.LevelDebug) {
 			h.logger.LogAttrs(ctx, slog.LevelDebug, "Failed to write comment", slog.Any("error", err))
 		}
@@ -904,7 +1057,7 @@ func (w *chunkWriter) release() {
 	}
 }
 
-func (h *Hub) shutdown(ctx context.Context, s *LocalSubscriber) {
+func (h *Hub) shutdown(ctx context.Context, s *LocalSubscriber, reason DisconnectReason) {
 	defer s.subscriptionPermit.release()
 
 	// Notify that the client is closing the connection
@@ -912,14 +1065,31 @@ func (h *Hub) shutdown(ctx context.Context, s *LocalSubscriber) {
 
 	ctx = context.WithoutCancel(ctx)
 
-	if err := h.transport.RemoveSubscriber(ctx, s); err != nil && h.logger.Enabled(ctx, slog.LevelError) {
-		h.logger.LogAttrs(ctx, slog.LevelError, "Failed to remove subscriber on shutdown", slog.Any("error", err))
+	// A failed removal still reports active:false and the disconnect below:
+	// they reflect the client connection ending, which it did. A closed
+	// transport refusing the removal is not a failure: Close already
+	// disconnected its subscribers.
+	if err := h.transport.RemoveSubscriber(ctx, s); err != nil && !errors.Is(err, ErrClosedTransport) {
+		if h.logger.Enabled(ctx, slog.LevelError) {
+			h.logger.LogAttrs(ctx, slog.LevelError, "Failed to remove subscriber on shutdown", slog.Any("error", err))
+		}
+
+		// Keep a reason the loop already classified: it is the more specific.
+		if reason == DisconnectReasonUnknown {
+			reason = DisconnectReasonTransportError
+		}
 	}
 
 	h.dispatchSubscriptionUpdate(ctx, s, false)
 
 	if h.logger.Enabled(ctx, slog.LevelInfo) {
-		h.logger.LogAttrs(ctx, slog.LevelInfo, "Subscriber disconnected", slog.Any("subscriber", s), slog.String("client_ip", s.clientIP))
+		h.logger.LogAttrs(ctx, slog.LevelInfo, "Subscriber disconnected", slog.Any("subscriber", s), slog.String("client_ip", s.clientIP), slog.String("reason", string(reason)))
+	}
+
+	if r, isReporter := h.metrics.(DisconnectReasonReporter); isReporter {
+		r.SubscriberDisconnectedWithReason(s, reason)
+
+		return
 	}
 
 	h.metrics.SubscriberDisconnected(s)
@@ -929,6 +1099,11 @@ func (h *Hub) dispatchSubscriptionUpdate(ctx context.Context, s *LocalSubscriber
 	if !h.subscriptions {
 		return
 	}
+
+	// The update goes to other subscribers: a line the transport logs about
+	// one of them (a backpressure disconnect, say) must not carry s, which
+	// ctx may hold. A nil value hides it from the log handler.
+	dispatchCtx := context.WithValue(ctx, SubscriberContextKey, nil)
 
 	for _, subscription := range s.getSubscriptions(subscriptionFilter{}, active) {
 		j, err := jsonv2.Marshal(subscription, subscriptionJSONOptions)
@@ -951,8 +1126,16 @@ func (h *Hub) dispatchSubscriptionUpdate(ctx context.Context, s *LocalSubscriber
 			Type:    reservedEventType,
 		}
 
-		if err := h.transport.Dispatch(ctx, u); err != nil && h.logger.Enabled(ctx, slog.LevelError) {
-			h.logger.LogAttrs(ctx, slog.LevelError, "Failed to dispatch update", slog.Any("update", u), slog.Any("subscription", subscription.ID), slog.Any("error", err))
+		if err := h.transport.Dispatch(dispatchCtx, u); err != nil {
+			// A closed transport has no subscriber left to notify.
+			level := slog.LevelError
+			if errors.Is(err, ErrClosedTransport) {
+				level = slog.LevelDebug
+			}
+
+			if h.logger.Enabled(ctx, level) {
+				h.logger.LogAttrs(ctx, level, "Failed to dispatch update", slog.Any("update", u), slog.Any("subscription", subscription.ID), slog.Any("error", err))
+			}
 		}
 	}
 }

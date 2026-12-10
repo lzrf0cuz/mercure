@@ -98,6 +98,23 @@ func (s *Subscriber) SetMatchers(subscribed, allowedPrivate []TopicMatcher) {
 	s.setMatchers(subscribed, allowedPrivate)
 }
 
+// ReplayLimit returns how many stored updates a history replay for s may
+// test: 100,000 divided by the number of URL Patterns and URI Templates of s,
+// which every replayed update is tested against. A transport replays at most
+// that many of the newest updates, and answers a Last-Event-ID older than
+// them as unknown. ok is false when s has no such matchers: exact matchers
+// and "*" do not count.
+func (s *Subscriber) ReplayLimit() (limit uint32, ok bool) {
+	n := s.compiledMatcherCount()
+	if n == 0 {
+		return 0, false
+	}
+
+	// The quotient is at most maxReplayURLPatternTests, so it fits a uint32;
+	// min states that bound for gosec.
+	return uint32(min(maxReplayURLPatternTests/n, maxReplayURLPatternTests)), true
+}
+
 func (s *Subscriber) matchesAny(topics []string, matchers []TopicMatcher, programs []pinnedMatcher) bool {
 	for i, m := range matchers {
 		var c compiledMatcher

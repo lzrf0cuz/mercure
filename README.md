@@ -30,9 +30,20 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License and Copyright
 
-AGPL-3.0 with the Mercure Library Exception, which lets proprietary applications embed the hub. See [license information](https://mercure.rocks/docs/hub/license).
+This fork is licensed under AGPL-3.0. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+
+Upstream Mercure is licensed under AGPL-3.0-only with the Mercure Library Exception. The exception covers upstream's released code, not this fork's modifications. See upstream's [license information](https://mercure.rocks/docs/hub/license).
 
 ## Credits
 
 Created by [Kévin Dunglas](https://dunglas.fr). Graphic design by [Laury Sorriaux](https://github.com/ginifizz).
 Sponsored by [Les-Tilleuls.coop](https://les-tilleuls.coop).
+
+## Fork additions
+
+This fork adds an in-repo Redis/Valkey Streams transport at
+[`redistransport/`](redistransport/README.md). See its
+[architecture notes](redistransport/docs/architecture.md#architecture) for diagrams
+of the publish/dispatch/presence subsystems and the categorized
+[configuration reference](redistransport/docs/configuration.md#configuration-reference)
+for every Caddyfile directive.

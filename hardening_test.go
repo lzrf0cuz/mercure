@@ -138,7 +138,7 @@ func TestSubscribeContentConsumed(t *testing.T) {
 
 					s, _ := hub.registerSubscriber(t.Context(), w, req)
 					if s != nil {
-						t.Cleanup(func() { hub.shutdown(t.Context(), s) })
+						t.Cleanup(func() { hub.shutdown(t.Context(), s, DisconnectReasonUnknown) })
 					}
 
 					if size > 1024 {
