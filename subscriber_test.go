@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -182,6 +184,129 @@ func TestLiveQueueBoundedBeforeReady(t *testing.T) {
 	assert.Zero(t, s.Ready(ctx))
 }
 
+func TestClaimBackpressureLoss(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	t.Run("out channel full", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+		s.Ready(ctx)
+
+		for range MinSubscriberOutBuffer {
+			require.True(t, s.Dispatch(ctx, &Update{}, false))
+		}
+
+		assert.False(t, s.ClaimBackpressureLoss(), "the subscriber has not fallen behind yet")
+		assert.False(t, s.Dispatch(ctx, &Update{}, false))
+
+		s.Disconnect()
+		assert.True(t, s.ClaimBackpressureLoss(), "a later Disconnect does not clear the unclaimed loss")
+		assert.False(t, s.ClaimBackpressureLoss(), "the claim succeeds once")
+	})
+
+	t.Run("live queue overflows in Dispatch before Ready", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+
+		for range MinSubscriberOutBuffer {
+			require.True(t, s.Dispatch(ctx, &Update{}, false), "queued: the subscriber is not ready")
+		}
+
+		assert.False(t, s.Dispatch(ctx, &Update{}, false))
+		assert.False(t, s.ready.Load())
+		assert.True(t, s.ClaimBackpressureLoss())
+		assert.False(t, s.ClaimBackpressureLoss(), "the claim succeeds once")
+	})
+
+	t.Run("live queue overflows in Ready", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+		require.True(t, s.Dispatch(ctx, &Update{}, false), "queued: the subscriber is not ready")
+
+		for range MinSubscriberOutBuffer {
+			require.True(t, s.Dispatch(ctx, &Update{}, true))
+		}
+
+		assert.Zero(t, s.Ready(ctx))
+		assert.True(t, s.disconnected.Load())
+		assert.True(t, s.ClaimBackpressureLoss())
+		assert.False(t, s.ClaimBackpressureLoss(), "the claim succeeds once")
+	})
+
+	t.Run("Disconnect", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{})
+		s.Ready(ctx)
+		s.Disconnect()
+
+		assert.False(t, s.ClaimBackpressureLoss())
+	})
+
+	t.Run("concurrent claims", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			rounds    = 500
+			claimants = 64
+		)
+
+		for range rounds {
+			s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+			s.Ready(ctx)
+
+			for range MinSubscriberOutBuffer {
+				require.True(t, s.Dispatch(ctx, &Update{}, false))
+			}
+
+			require.False(t, s.Dispatch(ctx, &Update{}, false))
+
+			var (
+				wg     sync.WaitGroup
+				claims atomic.Int32
+			)
+
+			start := make(chan struct{})
+
+			for range claimants {
+				wg.Go(func() {
+					<-start
+
+					if s.ClaimBackpressureLoss() {
+						claims.Add(1)
+					}
+				})
+			}
+
+			close(start)
+			wg.Wait()
+
+			require.Equal(t, int32(1), claims.Load(), "exactly one of %d concurrent claims succeeds", claimants)
+		}
+	})
+
+	t.Run("Dispatch after Disconnect", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+		s.Ready(ctx)
+
+		for range MinSubscriberOutBuffer {
+			require.True(t, s.Dispatch(ctx, &Update{}, false))
+		}
+
+		s.Disconnect()
+
+		assert.False(t, s.Dispatch(ctx, &Update{}, false))
+		assert.False(t, s.ClaimBackpressureLoss())
+	})
+}
+
 // Subscription events are private updates whose topics the client sizes: a
 // stream whose grants exclude them must not run its own URL Patterns on them.
 func TestMatchTopicsChecksGrantsFirst(t *testing.T) {
@@ -210,4 +335,75 @@ func TestMatchTopicsChecksGrantsFirst(t *testing.T) {
 
 	assert.True(t, s.MatchTopics(topics, true))
 	assert.True(t, s.MatchTopics(topics, false))
+}
+
+func TestNewLocalSubscriberOutBuffer(t *testing.T) {
+	t.Parallel()
+
+	tms := &TopicMatcherStore{}
+
+	t.Run("default when unconfigured", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms)
+		assert.Equal(t, outBufferLength, cap(s.out))
+	})
+
+	t.Run("custom value sizes the out channel", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms, withOutBuffer(32))
+		assert.Equal(t, 32, cap(s.out))
+	})
+
+	t.Run("zero from an unconfigured hub falls back to default", func(t *testing.T) {
+		t.Parallel()
+
+		s := NewLocalSubscriber("", slog.Default(), tms, withOutBuffer(0))
+		assert.Equal(t, outBufferLength, cap(s.out))
+	})
+}
+
+// TestLocalSubscriberLiveQueueHonorsConfiguredBuffer: a smaller configured buffer
+// sheds the pre-ready liveQueue earlier. The subscriber is not Ready, so dispatches
+// take the liveQueue path, bounded by the out channel's free capacity.
+func TestLocalSubscriberLiveQueueHonorsConfiguredBuffer(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	s := NewLocalSubscriber("", slog.Default(), &TopicMatcherStore{}, withOutBuffer(MinSubscriberOutBuffer))
+
+	for range MinSubscriberOutBuffer {
+		assert.True(t, s.Dispatch(ctx, &Update{}, false), "updates up to the configured bound are queued")
+	}
+
+	assert.False(t, s.Dispatch(ctx, &Update{}, false), "exceeding the configured (small) bound sheds, well below the default 1000")
+}
+
+// A subscription with no URL Pattern or URI Template has no replay limit. A
+// limit for it would cap its replay on a Bolt history or a Redis stream longer
+// than 100,000 updates.
+func TestSubscriberReplayLimitWithoutCountedMatchers(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                string
+		subscribed, private []TopicMatcher
+	}{
+		{"no matchers", nil, nil},
+		{"exact matchers", stringsToExactMatchers([]string{"https://example.com/a"}), stringsToExactMatchers([]string{"https://example.com/b"})},
+		{"*", []TopicMatcher{urlPatternMatcher("*")}, stringsToExactMatchers([]string{"*"})},
+		{"deprecated topics without a template", []TopicMatcher{{Type: deprecatedMatcherTypeName, Pattern: "https://example.com/a"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := NewLocalSubscriber(EarliestLastEventID, slog.Default(), &TopicMatcherStore{})
+			s.setMatchers(tc.subscribed, tc.private)
+
+			limit, ok := s.ReplayLimit()
+			assert.False(t, ok)
+			assert.Zero(t, limit)
+		})
+	}
 }
