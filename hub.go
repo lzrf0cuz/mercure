@@ -25,6 +25,10 @@ const (
 	DefaultDispatchTimeout = 5 * time.Second
 	DefaultHeartbeat       = 40 * time.Second
 
+	// DefaultCORSMaxAge is how long a browser may cache a CORS preflight response
+	// when WithCORSMaxAge is not used.
+	DefaultCORSMaxAge = 12 * time.Hour
+
 	// DefaultMaxRequestBodySize bounds the publish and QUERY subscribe request
 	// bodies; larger requests are rejected with a 413 as the protocol requires.
 	DefaultMaxRequestBodySize int64 = 1 << 20 // 1 MiB
@@ -32,6 +36,14 @@ const (
 
 // ErrUnsupportedProtocolVersion is returned when the version passed is unsupported.
 var ErrUnsupportedProtocolVersion = errors.New("compatibility mode only supports protocol versions 7 and 8")
+
+// ErrInvalidSubscriberOutBuffer is returned by WithSubscriberOutBuffer for a
+// value that is neither 0 nor at least MinSubscriberOutBuffer.
+var ErrInvalidSubscriberOutBuffer = errors.New("subscriber out buffer must be 0 (use the default) or at least the minimum")
+
+// ErrInvalidCORSMaxAge is returned by WithCORSMaxAge for a negative duration or a
+// non-zero one shorter than a second.
+var ErrInvalidCORSMaxAge = errors.New("CORS max age must be 0 (send no header) or at least 1s")
 
 // ErrInvalidResourceIdentifier is returned when the configured resource
 // identifier is not an RFC 9728 protected resource identifier: an absolute
@@ -203,11 +215,54 @@ func WithDispatchTimeout(timeout time.Duration) Option {
 	}
 }
 
+// WithPublishTimeout bounds the dispatch of a single publish (disabled by
+// default). Dispatch runs detached from the publisher's request, so a client
+// disconnect doesn't abort it.
+//
+// Bolt and Local ignore the deadline. The Redis transport checks it while
+// waiting for the publisher rate limit, a pooled connection or a retry, and
+// cuts a command already sent when its go-redis client sets
+// ContextTimeoutEnabled (the Caddy module does). Without that option the
+// command runs until the client's read timeout: if it then fails, the 504
+// comes late; if the reply arrives first, the publish succeeds late. On
+// timeout PublishHandler returns 504 and the update may already be stored.
+// The hub doesn't deduplicate: a publisher that set an id should retry with
+// the same one so subscribers can drop the duplicate.
+//
+// A transport must return a deadline error only for ctx's own deadline; a
+// transport-internal deadline must be reported as a different error, otherwise
+// it may be answered as a publish timeout.
+func WithPublishTimeout(timeout time.Duration) Option {
+	return func(o *opt) error {
+		o.publishTimeout = timeout
+
+		return nil
+	}
+}
+
 // WithHeartbeat sets the frequency of the SSE keep-alive comments, defaults
 // to 40s, set to 0 to disable.
 func WithHeartbeat(interval time.Duration) Option {
 	return func(o *opt) error {
 		o.heartbeat = interval
+
+		return nil
+	}
+}
+
+// WithSubscriberOutBuffer sets the per-subscriber out-channel capacity (default
+// 1000), which also bounds the pre-ready queue. Each connected subscriber
+// commits this many *Update slots up front, so a large fleet may want it lower
+// to cut steady-state memory and cold-start allocation pressure. 0 keeps the
+// default; a positive value below MinSubscriberOutBuffer is rejected, since a buffer
+// that small sheds live updates.
+func WithSubscriberOutBuffer(size int) Option {
+	return func(o *opt) error {
+		if size != 0 && size < MinSubscriberOutBuffer {
+			return fmt.Errorf("%w %d, got %d", ErrInvalidSubscriberOutBuffer, MinSubscriberOutBuffer, size)
+		}
+
+		o.subscriberOutBuffer = size
 
 		return nil
 	}
@@ -390,6 +445,41 @@ func WithCORSOrigins(origins []string) Option {
 	}
 }
 
+// WithCORSAllowedHeaders sets the extra request headers the CORS preflight allows, beyond
+// Authorization, Cache-Control, Last-Event-ID and every header a claim binding reads. A later
+// call replaces the list. Each name must be a valid HTTP field name other than "*". Has an
+// effect only with WithCORSOrigins.
+func WithCORSAllowedHeaders(headers []string) Option {
+	return func(o *opt) error {
+		for _, h := range headers {
+			if err := validateCORSAllowedHeader(h); err != nil {
+				return err
+			}
+		}
+
+		o.corsExtraHeaders = slices.Clone(headers)
+
+		return nil
+	}
+}
+
+// WithCORSMaxAge sets how long a browser may cache a CORS preflight response, sent as
+// Access-Control-Max-Age in whole seconds (a fraction is truncated). Defaults to
+// DefaultCORSMaxAge. 0 sends no header, leaving the browser's own default. A negative
+// duration, or a non-zero one under 1s, is rejected with ErrInvalidCORSMaxAge. Browsers
+// apply their own upper limit. Has an effect only with WithCORSOrigins.
+func WithCORSMaxAge(d time.Duration) Option {
+	return func(o *opt) error {
+		if d < 0 || (d != 0 && d < time.Second) {
+			return fmt.Errorf("%w: got %s", ErrInvalidCORSMaxAge, d)
+		}
+
+		o.corsMaxAge = d
+
+		return nil
+	}
+}
+
 // WithTransport sets the transport to use.
 func WithTransport(t Transport) Option {
 	return func(o *opt) error {
@@ -399,7 +489,11 @@ func WithTransport(t Transport) Option {
 	}
 }
 
-// WithTopicMatcherStore sets the TopicMatcherStore instance to use.
+// WithTopicMatcherStore sets the TopicMatcherStore instance to use. Share a store
+// only between hubs with the same resource identifier. When the resource
+// identifier ends in "/.well-known/mercure", NewHub sets it as the store's base
+// URL, or returns [ErrConflictingBaseURL] when the store already has a different
+// one. The store keeps that base URL even when NewHub fails later.
 func WithTopicMatcherStore(tms *TopicMatcherStore) Option {
 	return func(o *opt) error {
 		o.topicMatcherStore = tms
@@ -454,12 +548,29 @@ func WithResourceIdentifier(resourceIdentifier string) Option {
 	}
 }
 
+// WithCodec sets the Codec used for serializing updates in transports.
+// NewHub passes it to the transport through TransportCodec.SetCodec, once,
+// and only when the codec is non-nil and the transport implements
+// TransportCodec. Without this option the hub does not call SetCodec, and
+// the transport keeps whatever codec it already has: its own default,
+// unless an earlier hub already called SetCodec on it (a transport can be
+// reused across hubs, e.g. Caddy's usage pool keeps one live across
+// reloads).
+func WithCodec(c Codec) Option {
+	return func(o *opt) error {
+		o.codec = c
+
+		return nil
+	}
+}
+
 // opt contains the available options.
 //
 // If you change this, also update the Caddy module and the documentation.
 type opt struct {
 	transport                    Transport
 	topicMatcherStore            *TopicMatcherStore
+	codec                        Codec
 	anonymous                    bool
 	debug                        bool
 	subscriptions                bool
@@ -471,6 +582,8 @@ type opt struct {
 	drainTimeout                 time.Duration
 	dispatchTimeout              time.Duration
 	heartbeat                    time.Duration
+	publishTimeout               time.Duration
+	subscriberOutBuffer          int
 	maxRequestBodySize           int64
 	subscriptionLimits           SubscriptionLimits
 	clientIPFunc                 func(*http.Request) string
@@ -482,6 +595,8 @@ type opt struct {
 	publishOrigins               []string
 	publishWOrigins              []wildcard
 	corsOrigins                  []string
+	corsExtraHeaders             []string
+	corsMaxAge                   time.Duration
 	allowedOrigins               []string
 	cookieName                   string
 	protocolVersionCompatibility int
@@ -489,6 +604,7 @@ type opt struct {
 	resourceMetadataURL          string
 	authorizationServers         []string
 	shortHMACKeys                []shortHMACKey
+	claimHeaderBindings          []ClaimHeaderBinding
 }
 
 // shortHMACKey records a weak HMAC key until the logger is known.
@@ -606,6 +722,7 @@ func NewHub(ctx context.Context, options ...Option) (*Hub, error) {
 		dispatchTimeout:    DefaultDispatchTimeout,
 		heartbeat:          DefaultHeartbeat,
 		maxRequestBodySize: DefaultMaxRequestBodySize,
+		corsMaxAge:         DefaultCORSMaxAge,
 	}
 
 	for _, o := range options {
@@ -618,14 +735,7 @@ func NewHub(ctx context.Context, options ...Option) (*Hub, error) {
 		opt.logger = slog.New(mercureHandler{slog.Default().Handler()})
 	}
 
-	for _, k := range opt.shortHMACKeys {
-		opt.logger.LogAttrs(ctx, slog.LevelWarn, "The HMAC key is shorter than the hash output (RFC 7518 §3.2), which weakens token signatures: use a longer random secret.",
-			slog.String("issuer", k.issuer), slog.String("role", k.role), slog.Int("min_length", k.minLen))
-	}
-
-	if slices.Contains(opt.publishOrigins, "null") {
-		opt.logger.LogAttrs(ctx, slog.LevelWarn, `The "null" publish origin lets any site publish with a user's cookie: browsers send it for sandboxed iframes, data: URLs and local files.`)
-	}
+	opt.logConfigWarnings(ctx)
 
 	if opt.topicMatcherStore == nil {
 		tms, err := NewTopicMatcherStore(DefaultTopicMatcherStoreCacheSize)
@@ -644,10 +754,6 @@ func NewHub(ctx context.Context, options ...Option) (*Hub, error) {
 		opt.transport = NewLocalTransport(NewSubscriberList(DefaultSubscriberListCacheSize))
 	}
 
-	if ttss, ok := opt.transport.(TransportTopicMatcherStore); ok {
-		ttss.SetTopicMatcherStore(opt.topicMatcherStore)
-	}
-
 	if opt.metrics == nil {
 		opt.metrics = NopMetrics{}
 	}
@@ -656,10 +762,47 @@ func NewHub(ctx context.Context, options ...Option) (*Hub, error) {
 		opt.cookieName = defaultCookieName
 	}
 
+	if err := opt.applyForkOptions(); err != nil {
+		return nil, err
+	}
+
+	// After applyForkOptions, so a failed NewHub leaves a shared transport's store unchanged.
+	if ttss, ok := opt.transport.(TransportTopicMatcherStore); ok {
+		ttss.SetTopicMatcherStore(opt.topicMatcherStore)
+	}
+
 	h := &Hub{opt: opt, ctx: ctx, drainCh: make(chan struct{}), subscriptionLimiter: &subscriptionLimiter{limits: opt.subscriptionLimits, tokens: make(map[[32]byte]int), clients: make(map[string]int)}}
 	h.initHandler()
 
 	return h, nil
+}
+
+// logConfigWarnings warns about weakening settings once NewHub has set the logger.
+func (o *opt) logConfigWarnings(ctx context.Context) {
+	for _, k := range o.shortHMACKeys {
+		o.logger.LogAttrs(ctx, slog.LevelWarn, "The HMAC key is shorter than the hash output (RFC 7518 §3.2), which weakens token signatures: use a longer random secret.",
+			slog.String("issuer", k.issuer), slog.String("role", k.role), slog.Int("min_length", k.minLen))
+	}
+
+	if slices.Contains(o.publishOrigins, "null") {
+		o.logger.LogAttrs(ctx, slog.LevelWarn, `The "null" publish origin lets any site publish with a user's cookie: browsers send it for sandboxed iframes, data: URLs and local files.`)
+	}
+}
+
+// applyForkOptions runs once NewHub has set every default. It runs the set-level
+// claim binding checks (zero values, overlap, counting rules and JWT
+// preconditions) before it hands the codec to the transport, so a failed NewHub
+// leaves a shared transport's codec unchanged.
+func (o *opt) applyForkOptions() error {
+	if err := o.validateClaimHeaderBindings(); err != nil {
+		return err
+	}
+
+	if tc, ok := o.transport.(TransportCodec); ok && o.codec != nil {
+		tc.SetCodec(o.codec)
+	}
+
+	return nil
 }
 
 // Stop stops the hub.

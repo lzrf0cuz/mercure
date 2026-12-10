@@ -1510,10 +1510,18 @@ func BenchmarkSubscribe(b *testing.B) {
 func hubShutdownTestHub(ctx context.Context, tb testing.TB, writeTimeout time.Duration) *Hub {
 	tb.Helper()
 
+	return hubShutdownTestHubWithOptions(ctx, tb, writeTimeout)
+}
+
+// hubShutdownTestHubWithOptions builds a hub like hubShutdownTestHub, with
+// extra options appended (e.g. WithMetrics for the disconnect-reason tests).
+func hubShutdownTestHubWithOptions(ctx context.Context, tb testing.TB, writeTimeout time.Duration, extra ...Option) *Hub {
+	tb.Helper()
+
 	tms, err := NewTopicMatcherStore(0)
 	require.NoError(tb, err)
 
-	h, err := NewHub(ctx,
+	opts := append([]Option{
 		WithAnonymous(),
 		WithIssuers([]Issuer{{
 			Identifier: testIssuer,
@@ -1523,7 +1531,9 @@ func hubShutdownTestHub(ctx context.Context, tb testing.TB, writeTimeout time.Du
 		WithResourceIdentifier(testResourceIdentifier),
 		WithTopicMatcherStore(tms),
 		WithWriteTimeout(writeTimeout),
-	)
+	}, extra...)
+
+	h, err := NewHub(ctx, opts...)
 	require.NoError(tb, err)
 
 	return h
@@ -1741,6 +1751,38 @@ func TestDrainWithoutWriteTimeout(t *testing.T) {
 	})
 }
 
+// Connections ended by a drain are reported as write_timeout, never hub_shutdown:
+// the hub context is cancelled only after the drain (see docs/production/metrics.md).
+func TestDrainReportsWriteTimeoutDisconnectReason(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		writeTimeout time.Duration
+	}{
+		{name: "write timeout later than the drain", writeTimeout: 20 * time.Minute},
+		{name: "no write timeout", writeTimeout: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				const drainTimeout = 5 * time.Minute
+
+				metrics := &recordingMetrics{}
+				hub := hubDrainTestHub(t.Context(), t, tc.writeTimeout, drainTimeout, WithMetrics(metrics))
+
+				runSubscribeUntilIdle(t.Context(), t, hub, newSubscribeRecorder(), func(*LocalTransport) {
+					hub.Drain()
+					time.Sleep(drainTimeout + time.Second)
+				})
+
+				assert.Equal(t, []DisconnectReason{DisconnectReasonWriteTimeout}, metrics.reasons())
+			})
+		})
+	}
+}
+
 // Without a deadline, a reload must still close the connection, or Shutdown would hang.
 func TestDrainReloadWithoutWriteTimeoutStillExits(t *testing.T) {
 	t.Parallel()
@@ -1952,7 +1994,7 @@ func TestWriteFailureEndsSubscriptionAtAnyLogLevel(t *testing.T) {
 	w := &failingRecorder{ResponseRecorder: httptest.NewRecorder()}
 	rc := h.newResponseController(w, &LocalSubscriber{})
 
-	assert.False(t, h.write(t.Context(), rc, "data: foo\n\n"))
+	assert.False(t, h.write(t.Context(), rc, []byte("data: foo\n\n")))
 }
 
 func TestDispatchWriteDeadlineFailureEndsSubscriptionAtAnyLogLevel(t *testing.T) {
@@ -2116,10 +2158,10 @@ func TestWriteRefusedPastWriteDeadline(t *testing.T) {
 	rc := h.newResponseController(w, &LocalSubscriber{})
 
 	rc.writeDeadline = time.Now().Add(time.Minute)
-	require.True(t, h.write(t.Context(), rc, "data: before\n\n"))
+	require.True(t, h.write(t.Context(), rc, []byte("data: before\n\n")))
 
 	rc.writeDeadline = time.Now().Add(-time.Millisecond)
-	assert.False(t, h.write(t.Context(), rc, "data: after\n\n"))
+	assert.False(t, h.write(t.Context(), rc, []byte("data: after\n\n")))
 	assert.Equal(t, "data: before\n\n", w.Body.String())
 }
 
@@ -2679,6 +2721,18 @@ func TestResponseControllerInterrupted(t *testing.T) {
 	assert.True(t, rc.interrupted(t.Context().Done(), nil, nil))
 }
 
+// A failed dispatch deadline must fail the write even when Info logging is
+// disabled: only the log line is gated on the level.
+func TestDispatchWriteDeadlineFailsWithInfoDisabled(t *testing.T) {
+	t.Parallel()
+
+	// DiscardHandler reports every level, Info included, as disabled.
+	h := &Hub{opt: &opt{dispatchTimeout: time.Second, logger: slog.New(slog.DiscardHandler)}}
+	rc := h.newResponseController(&stubStreamWriter{deadlineErr: io.ErrClosedPipe}, &LocalSubscriber{})
+
+	assert.False(t, rc.setDispatchWriteDeadline(t.Context()))
+}
+
 // refusingTransport records dispatched updates and removed subscribers and
 // refuses to register subscribers, to exercise the registration-failure path.
 type refusingTransport struct {
@@ -3033,4 +3087,737 @@ func TestSubscribeIncremental(t *testing.T) {
 	hub.SubscribeHandler(w, req)
 
 	assert.Equal(t, "?1", w.Header().Get("Incremental"))
+}
+
+// outBufferCapturingTransport records the out-channel capacity of the subscriber
+// passed to AddSubscriber, so a test can assert the Hub option propagated.
+type outBufferCapturingTransport struct {
+	nopTransport
+
+	capacity int
+}
+
+func (tr *outBufferCapturingTransport) AddSubscriber(_ context.Context, s *LocalSubscriber) error {
+	tr.capacity = cap(s.out)
+
+	return nil
+}
+
+// TestSubscribeHandlerThreadsOutBuffer proves the Hub option value reaches the
+// created subscriber's channel end-to-end (WithSubscriberOutBuffer →
+// h.subscriberOutBuffer → withOutBuffer → NewLocalSubscriber), not just the
+// lower-level withOutBuffer option in isolation.
+func TestSubscribeHandlerThreadsOutBuffer(t *testing.T) {
+	t.Parallel()
+
+	tr := &outBufferCapturingTransport{}
+	hub := createAnonymousDummy(t, WithTransport(tr), WithSubscriberOutBuffer(32))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	req := httptest.NewRequest(http.MethodGet, defaultHubURL+"?match=https://example.com/foo", nil).WithContext(ctx)
+
+	// The client goes away as soon as the stream opens.
+	hub.SubscribeHandler(&responseTester{expectedStatusCode: http.StatusOK, expectedBody: ":\n", cancel: cancel, tb: t}, req)
+
+	assert.Equal(t, 32, tr.capacity, "WithSubscriberOutBuffer(32) must size the created subscriber's out channel")
+}
+
+// TestWithSubscriberOutBufferRejectsSubMinimum: a positive value below the floor
+// is rejected at construction (not silently coerced to the default); 0 means
+// "use the default" and at/above the floor is accepted verbatim.
+func TestWithSubscriberOutBufferRejectsSubMinimum(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int{-1, 1, MinSubscriberOutBuffer - 1} {
+		_, err := NewHub(t.Context(), WithSubscriberOutBuffer(size))
+		require.ErrorIs(t, err, ErrInvalidSubscriberOutBuffer, "size %d must be rejected, not silently coerced", size)
+	}
+
+	for _, size := range []int{0, MinSubscriberOutBuffer, 4096} {
+		h, err := NewHub(t.Context(), WithSubscriberOutBuffer(size))
+		require.NoError(t, err)
+		assert.Equal(t, size, h.subscriberOutBuffer)
+	}
+}
+
+type writeFlushSample struct {
+	seconds float64
+	ok      bool
+}
+
+// recordingMetrics records connects, the disconnect reasons reported through
+// DisconnectReasonReporter, the plain SubscriberDisconnected calls, and the
+// WriteFlushObserver observations.
+type recordingMetrics struct {
+	mu                  sync.Mutex
+	connected           int
+	disconnected        int
+	disconnectedReasons []DisconnectReason
+	writeFlushes        []writeFlushSample
+}
+
+func (m *recordingMetrics) SubscriberConnected(*LocalSubscriber) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.connected++
+}
+
+func (m *recordingMetrics) SubscriberDisconnected(*LocalSubscriber) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.disconnected++
+}
+
+func (*recordingMetrics) UpdatePublished(*Update) {}
+
+func (m *recordingMetrics) SubscriberDisconnectedWithReason(_ *LocalSubscriber, reason DisconnectReason) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.disconnectedReasons = append(m.disconnectedReasons, reason)
+}
+
+func (m *recordingMetrics) ObserveWriteFlush(seconds float64, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.writeFlushes = append(m.writeFlushes, writeFlushSample{seconds: seconds, ok: ok})
+}
+
+func (m *recordingMetrics) connects() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.connected
+}
+
+func (m *recordingMetrics) reasons() []DisconnectReason {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return slices.Clone(m.disconnectedReasons)
+}
+
+func (m *recordingMetrics) plainDisconnects() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.disconnected
+}
+
+func (m *recordingMetrics) writeFlushSamples() []writeFlushSample {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return slices.Clone(m.writeFlushes)
+}
+
+// baseOnlyMetrics implements Metrics but not DisconnectReasonReporter, and
+// counts the SubscriberDisconnected calls.
+type baseOnlyMetrics struct {
+	mu           sync.Mutex
+	disconnected int
+}
+
+func (*baseOnlyMetrics) SubscriberConnected(*LocalSubscriber) {}
+
+func (m *baseOnlyMetrics) SubscriberDisconnected(*LocalSubscriber) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.disconnected++
+}
+
+func (*baseOnlyMetrics) UpdatePublished(*Update) {}
+
+func (m *baseOnlyMetrics) plainDisconnects() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.disconnected
+}
+
+// noWriteFlushObserverMetrics implements Metrics but not WriteFlushObserver.
+type noWriteFlushObserverMetrics struct{}
+
+func (noWriteFlushObserverMetrics) SubscriberConnected(*LocalSubscriber)    {}
+func (noWriteFlushObserverMetrics) SubscriberDisconnected(*LocalSubscriber) {}
+func (noWriteFlushObserverMetrics) UpdatePublished(*Update)                 {}
+
+// stubStreamWriter is a flushable ResponseWriter with deadline support whose
+// Write, FlushError and SetWriteDeadline return the configured errors. By
+// default it models HTTP/1: once a Write failed the next FlushError reports
+// that error. With flushForgetsWriteErr it reproduces the sequence HTTP/2
+// produces after a failed write that bypassed the buffer: every Write fails,
+// FlushError returns nil, SetWriteDeadline returns nil.
+type stubStreamWriter struct {
+	header      http.Header
+	writeErr    error
+	flushErr    error
+	deadlineErr error
+
+	flushForgetsWriteErr bool
+
+	// healthyStart applies the errors only after the first flush and the
+	// first write deadline: a failure there ends the subscription at once.
+	healthyStart         bool
+	flushed, deadlineSet bool
+
+	// stall makes the first Write sleep this long before it returns, as a
+	// write to a client that stopped reading. With healthyStart the startup
+	// write is exempt, so the stall hits the first Write after the start;
+	// without it, the startup write is the first Write and stalls.
+	stall time.Duration
+
+	writeFailed error
+
+	// written collects the bytes of the Writes that succeeded; flushes counts
+	// the FlushError calls, the start's included.
+	written bytes.Buffer
+	flushes int
+}
+
+func (w *stubStreamWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = http.Header{}
+	}
+
+	return w.header
+}
+
+func (w *stubStreamWriter) Write(p []byte) (int, error) {
+	if w.stall > 0 && (!w.healthyStart || w.flushed) {
+		stall := w.stall
+		w.stall = 0
+
+		time.Sleep(stall)
+	}
+
+	if w.writeErr != nil && (!w.healthyStart || w.flushed) {
+		if !w.flushForgetsWriteErr {
+			w.writeFailed = w.writeErr
+		}
+
+		return 0, w.writeErr
+	}
+
+	w.written.Write(p)
+
+	return len(p), nil
+}
+
+func (*stubStreamWriter) WriteHeader(int) {}
+
+func (w *stubStreamWriter) FlushError() error {
+	w.flushes++
+
+	if w.healthyStart && !w.flushed {
+		w.flushed = true
+
+		return nil
+	}
+
+	if w.writeFailed != nil {
+		return w.writeFailed
+	}
+
+	return w.flushErr
+}
+
+func (w *stubStreamWriter) SetWriteDeadline(time.Time) error {
+	if w.healthyStart && !w.deadlineSet {
+		w.deadlineSet = true
+
+		return nil
+	}
+
+	return w.deadlineErr
+}
+
+// errTransportOffline is what errorRemovingTransport's RemoveSubscriber returns.
+var errTransportOffline = errors.New("transport offline")
+
+// errorRemovingTransport is a LocalTransport whose RemoveSubscriber fails with removeErr.
+type errorRemovingTransport struct {
+	*LocalTransport
+
+	removeErr error
+}
+
+func (t *errorRemovingTransport) RemoveSubscriber(context.Context, *LocalSubscriber) error {
+	return t.removeErr
+}
+
+// runSubscribeUntilIdle starts a subscription on w in the synctest bubble,
+// waits for it to register and block, then runs act (which may be nil) and
+// waits for the bubble to go idle.
+func runSubscribeUntilIdle(ctx context.Context, t *testing.T, hub *Hub, w http.ResponseWriter, act func(transport *LocalTransport)) {
+	t.Helper()
+
+	transport, _ := hub.transport.(*LocalTransport)
+
+	go func() {
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, defaultHubURL+"?match=https://example.com/books/1", nil)
+		hub.SubscribeHandler(w, req)
+	}()
+
+	synctest.Wait()
+
+	transport.RLock()
+	registered := transport.subscribers.Len()
+	transport.RUnlock()
+
+	require.Equal(t, 1, registered, "the subscriber must be registered")
+
+	if act != nil {
+		act(transport)
+	}
+
+	synctest.Wait()
+}
+
+// dispatchBook dispatches an update the subscription of runSubscribeUntilIdle receives.
+func dispatchBook(t *testing.T) func(transport *LocalTransport) {
+	t.Helper()
+
+	return func(transport *LocalTransport) {
+		require.NoError(t, transport.Dispatch(t.Context(), &Update{
+			Topics: []string{"https://example.com/books/1"},
+			Data:   "book",
+		}))
+	}
+}
+
+// Each way out of SubscribeHandler's loop is reported with its reason, through
+// DisconnectReasonReporter only: SubscriberDisconnected must not
+// also count it. Each exit follows exactly one SubscriberConnected.
+func TestSubscribeHandlerReportsDisconnectReason(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		writeTimeout time.Duration
+		options      []Option
+		writer       func() http.ResponseWriter
+		// act runs once the subscriber is registered; cancelHub and
+		// cancelReq cancel the hub's and the request's contexts.
+		act  func(t *testing.T, transport *LocalTransport, cancelHub, cancelReq context.CancelFunc)
+		want DisconnectReason
+	}{
+		{
+			name: "hub shutdown",
+			writer: func() http.ResponseWriter {
+				return newSubscribeRecorder()
+			},
+			act: func(_ *testing.T, _ *LocalTransport, cancelHub, _ context.CancelFunc) {
+				cancelHub()
+			},
+			want: DisconnectReasonHubShutdown,
+		},
+		{
+			name:         "client closed",
+			writeTimeout: 5 * time.Minute,
+			writer: func() http.ResponseWriter {
+				return newSubscribeRecorder()
+			},
+			act: func(_ *testing.T, _ *LocalTransport, _, cancelReq context.CancelFunc) {
+				cancelReq()
+			},
+			want: DisconnectReasonClientClosed,
+		},
+		{
+			// Subscriptions enabled: the connect is reported as when they are not.
+			name:         "client closed with subscriptions",
+			writeTimeout: 5 * time.Minute,
+			options:      []Option{WithSubscriptions()},
+			writer: func() http.ResponseWriter {
+				return newSubscribeRecorder()
+			},
+			act: func(_ *testing.T, _ *LocalTransport, _, cancelReq context.CancelFunc) {
+				cancelReq()
+			},
+			want: DisconnectReasonClientClosed,
+		},
+		{
+			// writeTimeout is shorter than the default dispatchTimeout, so the
+			// timer is armed at the write deadline itself.
+			name:         "write timeout",
+			writeTimeout: 100 * time.Millisecond,
+			writer: func() http.ResponseWriter {
+				return newSubscribeRecorder()
+			},
+			act: func(*testing.T, *LocalTransport, context.CancelFunc, context.CancelFunc) {
+				time.Sleep(101 * time.Millisecond)
+			},
+			want: DisconnectReasonWriteTimeout,
+		},
+		{
+			// HTTP/1 model: the Flush after the failed Write reports it too.
+			name:         "update write failed",
+			writeTimeout: 5 * time.Minute,
+			writer: func() http.ResponseWriter {
+				return &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true}
+			},
+			act: func(t *testing.T, transport *LocalTransport, _, _ context.CancelFunc) {
+				t.Helper()
+
+				dispatchBook(t)(transport)
+			},
+			want: DisconnectReasonWriteFailed,
+		},
+		{
+			// HTTP/2 model: the Flush after the failed Write returns nil, so
+			// only the Write's own error can classify the exit.
+			name:         "update write failed, flush reports nothing",
+			writeTimeout: 5 * time.Minute,
+			writer: func() http.ResponseWriter {
+				return &stubStreamWriter{writeErr: io.ErrClosedPipe, flushForgetsWriteErr: true, healthyStart: true}
+			},
+			act: func(t *testing.T, transport *LocalTransport, _, _ context.CancelFunc) {
+				t.Helper()
+
+				dispatchBook(t)(transport)
+			},
+			want: DisconnectReasonWriteFailed,
+		},
+		{
+			name:         "heartbeat write failed",
+			writeTimeout: 5 * time.Minute,
+			options:      []Option{WithHeartbeat(50 * time.Millisecond)},
+			writer: func() http.ResponseWriter {
+				return &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true}
+			},
+			act: func(*testing.T, *LocalTransport, context.CancelFunc, context.CancelFunc) {
+				time.Sleep(100 * time.Millisecond)
+			},
+			want: DisconnectReasonWriteFailed,
+		},
+		{
+			name:         "transport ended",
+			writeTimeout: 5 * time.Minute,
+			writer: func() http.ResponseWriter {
+				return newSubscribeRecorder()
+			},
+			act: func(t *testing.T, transport *LocalTransport, _, _ context.CancelFunc) {
+				t.Helper()
+
+				require.NoError(t, transport.Close(t.Context()))
+			},
+			want: DisconnectReasonTransportEnded,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				metrics := &recordingMetrics{}
+				hubCtx, cancelHub := context.WithCancel(t.Context())
+				hub := hubShutdownTestHubWithOptions(hubCtx, t, tc.writeTimeout, append([]Option{WithMetrics(metrics)}, tc.options...)...)
+				reqCtx, cancelReq := context.WithCancel(t.Context())
+
+				runSubscribeUntilIdle(reqCtx, t, hub, tc.writer(), func(transport *LocalTransport) {
+					tc.act(t, transport, cancelHub, cancelReq)
+				})
+
+				assert.Equal(t, []DisconnectReason{tc.want}, metrics.reasons())
+				assert.Equal(t, 1, metrics.connects(), "one SubscriberConnected per handler exit, subscriptions enabled or not")
+				assert.Zero(t, metrics.plainDisconnects(), "SubscriberDisconnected must not also count the disconnect")
+			})
+		})
+	}
+}
+
+// A failure in the first write, the first flush or the first write deadline
+// ends the subscription before its loop starts, and is reported as write_failed.
+func TestSubscribeHandlerReportsStartFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		writer *stubStreamWriter
+	}{
+		{"first write", &stubStreamWriter{writeErr: io.ErrClosedPipe}},
+		{"first flush", &stubStreamWriter{flushErr: io.ErrShortWrite}},
+		{"first write deadline", &stubStreamWriter{deadlineErr: io.ErrClosedPipe}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			metrics := &recordingMetrics{}
+			hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, WithMetrics(metrics))
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, defaultHubURL+"?match=https://example.com/books/1", nil)
+			hub.SubscribeHandler(tc.writer, req)
+
+			assert.Equal(t, []DisconnectReason{DisconnectReasonWriteFailed}, metrics.reasons())
+			assert.Equal(t, 1, metrics.connects())
+			// The start is not a heartbeat or a batch: no write+flush sample.
+			assert.Empty(t, metrics.writeFlushSamples())
+		})
+	}
+}
+
+// A write deadline the drain fails to set ends the subscription as write_failed.
+func TestSubscribeHandlerReportsDrainDeadlineFailure(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		metrics := &recordingMetrics{}
+		hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, WithMetrics(metrics), WithDrainTimeout(time.Second))
+		// The deadline set when the stream starts succeeds; the drain's fails.
+		w := &stubStreamWriter{deadlineErr: io.ErrClosedPipe, healthyStart: true}
+
+		runSubscribeUntilIdle(t.Context(), t, hub, w, func(*LocalTransport) { hub.Drain() })
+
+		assert.Equal(t, []DisconnectReason{DisconnectReasonWriteFailed}, metrics.reasons())
+		// Setting the drain's deadline is not a heartbeat or a batch: no write+flush sample.
+		assert.Empty(t, metrics.writeFlushSamples())
+	})
+}
+
+// A Metrics without DisconnectReasonReporter still gets SubscriberDisconnected.
+func TestSubscribeHandlerBaseMetricsFallback(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		metrics := &baseOnlyMetrics{}
+		hubCtx, cancelHub := context.WithCancel(t.Context())
+		hub := hubShutdownTestHubWithOptions(hubCtx, t, 0, WithMetrics(metrics))
+
+		runSubscribeUntilIdle(t.Context(), t, hub, newSubscribeRecorder(), func(*LocalTransport) { cancelHub() })
+
+		assert.Equal(t, 1, metrics.plainDisconnects())
+	})
+}
+
+// Every write is observed with its outcome, failures included, whichever
+// step failed.
+func TestWriteObserverOutcome(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		writer     http.ResponseWriter
+		wantFailed bool
+	}{
+		{name: "healthy", writer: newSubscribeRecorder()},
+		{name: "write fails", writer: &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true}, wantFailed: true},
+		{name: "write fails, flush reports nothing", writer: &stubStreamWriter{writeErr: io.ErrClosedPipe, flushForgetsWriteErr: true, healthyStart: true}, wantFailed: true},
+		{name: "flush fails", writer: &stubStreamWriter{flushErr: io.ErrShortWrite, healthyStart: true}, wantFailed: true},
+		// Needs a dispatch timeout to set the dispatch deadline at all.
+		{name: "deadline fails", writer: &stubStreamWriter{deadlineErr: io.ErrClosedPipe, healthyStart: true}, wantFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				metrics := &recordingMetrics{}
+				hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, WithMetrics(metrics), WithDispatchTimeout(100*time.Millisecond))
+
+				runSubscribeUntilIdle(t.Context(), t, hub, tc.writer, dispatchBook(t))
+
+				samples := metrics.writeFlushSamples()
+				require.Len(t, samples, 1)
+				assert.Equal(t, !tc.wantFailed, samples[0].ok)
+				assert.GreaterOrEqual(t, samples[0].seconds, 0.0)
+			})
+		})
+	}
+}
+
+// Each heartbeat and each batch of updates is classified by whether it ended
+// before the connection's write deadline. One that ends before it is observed
+// once, as ok or failed. One that fails or is refused after it reports
+// write_timeout and is not observed. A stall longer than the 5-minute
+// write_timeout puts the end of the write past the deadline.
+func TestSubscribeHandlerWriteFlushOutcome(t *testing.T) {
+	t.Parallel()
+
+	heartbeat := []Option{WithHeartbeat(50 * time.Millisecond)}
+	waitHeartbeat := func(*testing.T, *LocalTransport) { time.Sleep(60 * time.Millisecond) }
+	waitPastDeadline := func(*testing.T, *LocalTransport) { time.Sleep(7 * time.Minute) }
+	dispatch := func(t *testing.T, transport *LocalTransport) {
+		t.Helper()
+
+		dispatchBook(t)(transport)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		options []Option
+		writer  func() http.ResponseWriter
+		act     func(t *testing.T, transport *LocalTransport)
+		// wantReasons is empty while the subscription is still open.
+		wantReasons []DisconnectReason
+		wantSamples []bool
+	}{
+		{
+			name:        "heartbeat written",
+			options:     heartbeat,
+			writer:      func() http.ResponseWriter { return newSubscribeRecorder() },
+			act:         waitHeartbeat,
+			wantSamples: []bool{true},
+		},
+		{
+			name:        "heartbeat failed before the deadline",
+			options:     heartbeat,
+			writer:      func() http.ResponseWriter { return &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true} },
+			act:         waitHeartbeat,
+			wantReasons: []DisconnectReason{DisconnectReasonWriteFailed},
+			wantSamples: []bool{false},
+		},
+		{
+			name:    "heartbeat failed past the deadline",
+			options: heartbeat,
+			writer: func() http.ResponseWriter {
+				return &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true, stall: 6 * time.Minute}
+			},
+			act:         waitPastDeadline,
+			wantReasons: []DisconnectReason{DisconnectReasonWriteTimeout},
+		},
+		{
+			name:        "batch written",
+			writer:      func() http.ResponseWriter { return newSubscribeRecorder() },
+			act:         dispatch,
+			wantSamples: []bool{true},
+		},
+		{
+			name:        "batch failed before the deadline",
+			writer:      func() http.ResponseWriter { return &stubStreamWriter{writeErr: io.ErrClosedPipe, healthyStart: true} },
+			act:         dispatch,
+			wantReasons: []DisconnectReason{DisconnectReasonWriteFailed},
+			wantSamples: []bool{false},
+		},
+		{
+			// The update's Write succeeds after the stall; the flush is refused.
+			name:   "batch refused past the deadline",
+			writer: func() http.ResponseWriter { return &stubStreamWriter{healthyStart: true, stall: 6 * time.Minute} },
+			act: func(t *testing.T, transport *LocalTransport) {
+				t.Helper()
+
+				dispatch(t, transport)
+				waitPastDeadline(t, transport)
+			},
+			wantReasons: []DisconnectReason{DisconnectReasonWriteTimeout},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				metrics := &recordingMetrics{}
+				hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, append([]Option{WithMetrics(metrics)}, tc.options...)...)
+
+				runSubscribeUntilIdle(t.Context(), t, hub, tc.writer(), func(transport *LocalTransport) { tc.act(t, transport) })
+
+				assert.Equal(t, tc.wantReasons, metrics.reasons())
+
+				samples := metrics.writeFlushSamples()
+				outcomes := make([]bool, 0, len(samples))
+
+				for _, sample := range samples {
+					outcomes = append(outcomes, sample.ok)
+				}
+
+				assert.ElementsMatch(t, tc.wantSamples, outcomes)
+			})
+		})
+	}
+}
+
+// Updates queued behind the one being written are flushed together and
+// observed once, not once per update.
+func TestSubscribeHandlerObservesBatchOnce(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		metrics := &recordingMetrics{}
+		hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, WithMetrics(metrics))
+		// The first update's Write stalls, so the next three queue behind it.
+		w := &stubStreamWriter{healthyStart: true, stall: time.Second}
+
+		// Update i carries the ID book-i and the data "book i".
+		dispatch := func(transport *LocalTransport, i int) {
+			require.NoError(t, transport.Dispatch(t.Context(), &Update{
+				Topics: []string{"https://example.com/books/1"},
+				ID:     "book-" + strconv.Itoa(i),
+				Data:   "book " + strconv.Itoa(i),
+			}))
+		}
+
+		runSubscribeUntilIdle(t.Context(), t, hub, w, func(transport *LocalTransport) {
+			dispatch(transport, 1)
+			synctest.Wait()
+
+			for i := 2; i <= 4; i++ {
+				dispatch(transport, i)
+			}
+
+			time.Sleep(2 * time.Second)
+		})
+
+		// One sample for the first update and one for the batch of three.
+		samples := metrics.writeFlushSamples()
+		require.Len(t, samples, 2)
+		assert.True(t, samples[0].ok)
+		assert.True(t, samples[1].ok)
+
+		// Each of the four updates was delivered once, and the three queued ones
+		// shared one flush.
+		written := w.written.String()
+		assert.Equal(t, 4, strings.Count(written, "data: book"), "updates written")
+
+		for i := 1; i <= 4; i++ {
+			n := strconv.Itoa(i)
+			assert.Equal(t, 1, strings.Count(written, "id: book-"+n+"\ndata: book "+n+"\n\n"), "update %d", i)
+		}
+
+		assert.Equal(t, 3, w.flushes, "the start, the first update and the batch of three flush once each")
+	})
+}
+
+// Without WriteFlushObserver, writes still go through.
+func TestWriteObserverNonImplementerNoOps(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		hub := hubShutdownTestHubWithOptions(t.Context(), t, 5*time.Minute, WithMetrics(noWriteFlushObserverMetrics{}))
+		recorder := newSubscribeRecorder()
+
+		runSubscribeUntilIdle(t.Context(), t, hub, recorder, dispatchBook(t))
+
+		assert.Contains(t, recorder.Body.String(), "data: book")
+	})
+}
+
+// A RemoveSubscriber failure turns an unclassified exit into transport_error,
+// keeps a reason the loop already classified, and is logged.
+func TestShutdownReasonOnTransportError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in, want DisconnectReason
+	}{
+		{in: DisconnectReasonUnknown, want: DisconnectReasonTransportError},
+		{in: DisconnectReasonWriteFailed, want: DisconnectReasonWriteFailed},
+	} {
+		t.Run(string(tc.in), func(t *testing.T) {
+			t.Parallel()
+
+			metrics := &recordingMetrics{}
+			logs := &recordingLogHandler{}
+			hub := hubShutdownTestHubWithOptions(t.Context(), t, 0, WithMetrics(metrics), WithLogger(slog.New(logs)))
+			hub.transport = &errorRemovingTransport{LocalTransport: hub.transport.(*LocalTransport), removeErr: errTransportOffline}
+
+			hub.shutdown(t.Context(), NewLocalSubscriber("", slog.Default(), hub.topicMatcherStore), tc.in)
+
+			assert.Equal(t, []DisconnectReason{tc.want}, metrics.reasons())
+			assert.Zero(t, metrics.plainDisconnects())
+			assert.Len(t, logs.withError(slog.LevelError, errTransportOffline), 1, "records: %v", logs.messages())
+		})
+	}
 }

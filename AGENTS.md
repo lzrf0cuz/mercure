@@ -1,73 +1,159 @@
 # Mercure
 
-Reference implementation of the Mercure protocol.
+Mercure hub (Go, Caddy module) based on [dunglas/mercure](https://github.com/dunglas/mercure),
+with an optional Redis/Valkey Streams transport in `redistransport/`.
 
-## Layout
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution rules and the
+documents under `docs/` for configuration and operation.
 
-- `/` (root package): the hub, usable as a Go library.
-- `caddy/`: the Caddy module and the `mercure` binary (separate `go.mod`).
-- `spec/mercure.md`: the protocol specification (Mmark).
-- `conformance-tests/`: Playwright suite that checks any hub against the spec.
-- `docs/`: user documentation. `ui/`: debugger UI sources bundled into `public/vendor/`.
+## Modules
 
-## Build Tags
+The repository holds four Go modules, each with its own `go.mod`.
 
-Always pass these build tags when building, testing or linting, unless explicitly asked not to:
-`deprecated_transport,deprecated_topic,deprecated_claim,nobadger,nomysql,nopgx`
+| Path | Module | Purpose |
+|---|---|---|
+| `/` | `github.com/dunglas/mercure` | The hub library |
+| `/caddy` | `github.com/dunglas/mercure/caddy` | The Caddy module and the `mercure` binary (`caddy/mercure/`) |
+| `/redistransport` | `github.com/lzrf0cuz/mercure/redistransport` | Redis/Valkey Streams transport (AGPL-3.0) |
+| `/redistransport/caddy` | `github.com/lzrf0cuz/mercure/redistransport/caddy` | Caddy directives for the Redis transport |
 
-```console
-go test -tags "deprecated_transport,deprecated_topic,deprecated_claim,nobadger,nomysql,nopgx" ./...
+`caddy/go.mod` replaces the other three modules with local paths. When
+dependencies change, run `go mod tidy` in all four modules.
+
+The repository root is a library package. There is no `cmd/` directory: the
+`main` package is `caddy/mercure/main.go`.
+
+## Build tags
+
+Build and test the hub root and `caddy/` with these tags:
+
+```text
+nobadger,nomysql,nopgx
 ```
 
-CI also runs the suite with `deprecated_transport,nobadger,nomysql,nopgx` to cover the `!deprecated_topic` and `!deprecated_claim` variants. Run it too when touching those files.
+`GO_BUILD_TAGS` in `Taskfile.yml` holds the same list. The `redistransport/`
+modules do not need them. Prefer the `task` targets below, which pass the tags
+for you. With plain `go`:
 
-The Caddy module is a separate module: run its tests from `caddy/` with the same tags.
+```console
+go test -tags "nobadger,nomysql,nopgx" ./...
+```
+
+## Build, test and lint
+
+Run `task --list-all` for every target. Targets prefixed `rt:` run in
+`redistransport/`.
+
+| Goal | Command |
+|---|---|
+| Build the binary | `task go:build` |
+| Hub and Caddy module tests (race, coverage) | `task go:test` |
+| Redis transport tests (miniredis) | `task rt:test`, or `task rt:test:all` with the Caddy module |
+| Redis, Valkey and Cluster tests (needs Docker) | `task rt:test:real:matrix` |
+| Format Go code | `task go:fmt`, `task rt:fmt` |
+| Lint Go code | `task go:lint`, `task rt:lint:all` |
+| Lint Markdown, shell scripts, dashboards | `task md:lint`, `task sh:lint`, `task dashboard:lint` |
+| Shell script tests in `scripts/` | `task sh:test` |
+| Check the debug UI sources | `task ui:check` |
+| Validate a Caddyfile | `task caddy:validate CADDYFILE=path/to/Caddyfile` |
+
+The debug UI in `public/` is embedded in the binary. The `dev_ui` build tag
+serves it from disk instead. `task go:test:dev` and `task go:lint:dev` cover
+that variant.
+
+## Checks before sending a change
+
+Three gates build on each other.
+
+- `task ci`: formatting (Go and Caddyfile), vet, lint, tests (race), build
+  check, build-tag consistency, UI, Markdown, shell lint, shell tests and
+  dashboard checks across all four modules. It is deterministic. It does not
+  clean, install or use the network: Go modules come from the module cache and
+  `go.sum`, and the UI check stops with a pointer to `task ui:deps` when
+  `ui/node_modules` is stale.
+- `task gate`: `task ci`, plus the conformance helper self-test
+  (`task rt:conformance:selftest`, loopback only) and race stress
+  (`-race -count=5`). Still no clean, install or network.
+- `task release:check`: needs a clean tree. It runs `npm ci` in `ui/`, then
+  `govulncheck` and the npm freshness check (`task ui:outdated`). Those two
+  need network access, so their results change over time. After that it runs
+  `task gate`, the real-server test matrix, the Docker image build and the
+  Playwright conformance tests. Publishing stays with `task release:tag`.
+
+Benchmarks, real-server, network and Playwright runs are not part of `ci` or
+`gate`. Each one's `desc` in `task --list-all` says when to run it.
+Goroutine-leak checks run inside the Go tests (`goleak` in the transport's
+`TestMain`). With `CI=true`, `ci` skips the one check that needs the `upstream`
+git remote and prints a `skipped` line.
+
+Run `task ci` before opening a pull request.
 
 ## Tests
 
-### Spec behavior goes in the conformance suite
+Test spec behaviour in the black-box conformance suite (`conformance-tests/`,
+Playwright) whenever an HTTP client can observe it. Every Mercure
+implementation can run that suite. A conformance test stays
+implementation-agnostic:
 
-Test behavior the spec defines in `conformance-tests/` instead of in Go whenever a black-box client can observe it. Every Mercure implementation can run that suite.
+- Talk to the hub over HTTP only, through the endpoints the spec
+  (`spec/mercure.md`) defines.
+- Assert what the spec mandates (status codes, headers, event delivery, topic
+  matching, authorization), never Go error messages, logs or configuration.
+- Gate optional or implementation-defined behaviour behind an environment
+  variable, as `CUSTOM_ID` does.
+- Reuse the bundled development token, or sign a new one with the same key,
+  issuer and audience.
 
-A conformance test must stay implementation-agnostic:
+When the suite covers a new area, update the coverage section of
+`docs/ecosystem/conformance-tests.md`. Run the suite with `task conformance:bolt`
+(Bolt transport) or `task rt:conformance` (Redis transport).
 
-- Talk to the hub over HTTP only, through the endpoints the spec defines.
-- Assert what the spec mandates (status codes, headers, event delivery, topic matching, authorization), never Go-specific error messages, logs or configuration.
-- Gate optional or implementation-defined behavior behind an environment variable, as `CUSTOM_ID` does.
-- Reuse the bundled development token, or sign a new one with the same development key, issuer and audience.
+Write a Go test only for what the suite cannot cover:
 
-Update the coverage section of `docs/ecosystem/conformance-tests.md` when the suite covers a new area.
+- internals the HTTP API cannot observe
+- hub configuration and Caddy directives
+- concurrency and races
+- error paths a black-box client cannot trigger
+- behaviour beyond the spec
 
-### Go tests
+Never delete or migrate an existing Go test that still covers something
+relevant.
 
-Never delete or migrate existing Go tests that still cover something relevant. Write a Go test, alongside a conformance test when both apply, only for what the suite cannot cover:
+## Development loop
 
-- Internals the HTTP API cannot observe: transports, history storage, matcher caching, subscriber bookkeeping.
-- Hub configuration, options and the Caddy directives.
-- Concurrency, races and deadlocks (`go test -race`, see `tests/use-go-deadlock.sh`).
-- Error paths and edge cases a black-box client cannot trigger reliably.
-- Behavior this hub adds beyond the spec.
+| Goal | Command |
+|---|---|
+| Hub and debug UI in Docker (Bolt transport) | `task dev` |
+| Native hub with Redis, rebuilt on save | `task dev:redis` |
+| Same, from an empty database and Redis volume | `task dev:redis:fresh` |
+| Same, plus Prometheus and Grafana | `task dev:full` |
+| Run the hub natively without Redis | `task go:run` |
+| Install the toolchain (macOS: Homebrew; prints the list elsewhere) and create the local env files | `task setup` |
+| Create only the local env files | `task env:init` |
+| Check the local toolchain | `task doctor` |
 
-### Running the conformance suite
+`task setup` copies the committed `.env.dev.example` and
+`.env.dev.redis.example` to `.env.dev` and `.env.dev.redis`. It never
+overwrites an existing file. The copies are not tracked. For production, copy
+`.env.prod.example` to `.env.prod` yourself and fill it in.
 
-Start a playground hub on `https://localhost` as the "Start Mercure" step of `.github/workflows/ci.yml` does, then follow `docs/ecosystem/conformance-tests.md`:
+Put real secrets in `.env.local`, which is not tracked. `task dev:redis` and
+the tasks that call it load `.env.local` ahead of `.env.dev`. `task dev` runs
+the hub in Docker and reads only the compose env file (`.env.dev`, or the file
+named by `ENV_FILE`), so `.env.local` does not reach it.
 
-```console
-cd conformance-tests
-npm ci
-npx playwright install
-npx playwright test
-```
+## Code conventions
 
-## Lint
-
-```console
-golangci-lint run
-cd caddy && golangci-lint run --config ../.golangci.yml
-```
-
-## Conventions
-
+- The Go version is the one in `go.mod`. Use `range` over integers, `any`,
+  `log/slog` for logging and `errors.Is` / `errors.As` for error checks.
+- Code is formatted with `golangci-lint fmt` and must pass `golangci-lint`
+  with no reported issues.
 - Go identifiers use camelCase. snake_case appears only in JSON tags.
-- Files selected by a build tag are named `feature_tag.go`, with a `_notdeprecated` counterpart when needed (`matcher_deprecated.go`, `matcher_notdeprecated.go`).
-- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/) with the types listed in `CONTRIBUTING.md`.
+- Name a file selected by a build tag `<feature>_<variant>.go`, and give it a
+  counterpart when needed (`public_fs_dev.go` for `dev_ui`, `public_fs_embed.go`
+  for `!dev_ui`).
+- Never fold an `err != nil` check into the same condition as a log-level
+  check. See "Avoiding silent failures" in CONTRIBUTING.md.
+- Add tests with every behaviour change. Update the matching page under `docs/`.
+- Commit messages follow Conventional Commits.
+- Markdown follows the rules in `.rumdl.toml`.

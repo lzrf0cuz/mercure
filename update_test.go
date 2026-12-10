@@ -5,8 +5,11 @@ package mercure
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -227,4 +230,125 @@ func TestRepublishDuringSerialization(t *testing.T) {
 	wg.Go(func() { received.serializedEvent() })
 	require.NoError(t, hub.Publish(t.Context(), u))
 	wg.Wait()
+}
+
+// TestLogUpdateBoundedWithoutDebug pins LogValue's default attr set: without
+// Debug, the publisher-controlled type and data stay off the log line and only
+// the data length is reported.
+func TestLogUpdateBoundedWithoutDebug(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	u := &Update{
+		Topics: []string{"https://example.com/foo"},
+		ID:     "a", Retry: 3, Data: "bar", Type: "baz",
+	}
+
+	logger.Info("test", slog.Any("update", u))
+
+	log := buf.String()
+	assert.Contains(t, log, `"id":"a"`)
+	assert.Contains(t, log, `"data_bytes":3`)
+	assert.NotContains(t, log, `"type"`)
+	assert.NotContains(t, log, `"data":`)
+	assert.NotContains(t, log, "baz")
+}
+
+func TestLogUpdateNil(t *testing.T) {
+	t.Parallel()
+
+	var u *Update
+
+	assert.Equal(t, slog.GroupValue(), u.LogValue())
+}
+
+// A transport that matches without SubscriberList.MatchAny, such as the Redis
+// transport, never calls cacheEvent: the first serialization caches the event.
+func TestSerializedEventCachesWithoutFanOut(t *testing.T) {
+	t.Parallel()
+
+	u := &Update{
+		Topics: []string{"https://example.com/test"},
+		ID:     "test-id", Data: "hello world", Type: "message",
+	}
+
+	e1 := u.serializedEvent()
+	assert.Contains(t, string(e1), "id: test-id")
+	assert.Contains(t, string(e1), "data: hello world")
+	assert.Contains(t, string(e1), "event: message")
+	assert.Equal(t, u.String(), string(e1))
+
+	e2 := u.serializedEvent()
+	require.NotEmpty(t, e2)
+	assert.Same(t, &e1[0], &e2[0], "subscribers must share one cached byte slice")
+
+	// The shared slice is capped, so an append by one writer reallocates
+	// instead of writing into the array the other subscribers read.
+	assert.Equal(t, len(e1), cap(e1))
+}
+
+func TestSerializedEventConcurrentWithoutFanOut(t *testing.T) {
+	t.Parallel()
+
+	u := &Update{
+		Topics: []string{"https://example.com/concurrent"},
+		ID:     "concurrent-id", Data: "concurrent data",
+	}
+
+	// Call from multiple goroutines; must not race.
+	done := make(chan []byte, 100)
+
+	for range 100 {
+		go func() { done <- u.serializedEvent() }()
+	}
+
+	first := <-done
+	assert.Equal(t, u.String(), string(first))
+
+	for range 99 {
+		assert.Same(t, &first[0], &(<-done)[0], "all goroutines must share the cached event")
+	}
+}
+
+// TestSubscribeHandlerWritesCachedSSE pins that the subscriber write path goes
+// through serializedEvent: once SubscribeHandler has written the update, the
+// update's cached serialization must already have been built.
+func TestSubscribeHandlerWritesCachedSSE(t *testing.T) {
+	t.Parallel()
+
+	hub := createAnonymousDummy(t)
+	u := &Update{
+		Topics: []string{"https://example.com/books/1"},
+		Data:   "Hello World", ID: "b",
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	req := httptest.NewRequest(http.MethodGet, defaultHubURL+"?match=https://example.com/books/1", nil).WithContext(ctx)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		hub.SubscribeHandler(&responseTester{
+			expectedStatusCode: http.StatusOK,
+			expectedBody:       ":\nid: b\ndata: Hello World\n\n",
+			tb:                 t,
+			cancel:             cancel,
+		}, req)
+	}()
+
+	waitSubscribers(t, hub.transport.(*LocalTransport), 1)
+	require.NoError(t, hub.transport.Dispatch(t.Context(), u))
+	<-done
+
+	c := u.eventCache.Load()
+	require.NotNil(t, c)
+
+	notCached := false
+
+	c.once.Do(func() { notCached = true })
+	assert.False(t, notCached, "the subscriber write must use the update's cached serialization")
 }

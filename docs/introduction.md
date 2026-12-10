@@ -58,7 +58,7 @@ The Mercure.rocks Hub is licensed under AGPL-3.0. Concretely, that means you can
 
 - Run it on your own infrastructure with no connection limit, no message-rate limit, and no buffer cap other than disk size.
 - Use it in production behind a reverse proxy configured for streaming responses.
-- Build any kind of application on top of it, commercial or otherwise. Independent applications can communicate with it over HTTP, or embed it as a library, under their own licenses. See [License](reference/license.md).
+- Build any kind of application on top of it, commercial or otherwise. Independent applications can communicate with it over HTTP under their own licenses. Upstream's Mercure Library Exception also lets you embed upstream's released code as a library under your own license. This fork's modifications are AGPL-3.0 and are not covered by that exception (see [NOTICE.md](../NOTICE.md)). See [License](reference/license.md).
 
 Start with the [quickstart](getting-started/quickstart.md) to try it locally, or [choose Mercure Cloud](https://mercure.rocks/pricing) to skip installation. The [production guide](production/high-availability.md) explains clustering and Enterprise transports.
 
